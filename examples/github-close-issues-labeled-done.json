@@ -1,0 +1,12 @@
+{
+  "name": "Close issues labeled \"done\"",
+  "description": "When an issue gets the \"done\" label, comment and close it. Needs GITHUB_TOKEN on the server and a GitHub webhook pointing at this automation.",
+  "enabled": true,
+  "mode": "single",
+  "trigger": { "type": "github", "events": "issues", "actions": "labeled", "repo": "" },
+  "conditions": [{ "field": "trigger.label", "op": "==", "value": "done" }],
+  "actions": [
+    { "type": "github", "op": "comment", "repo": "{{trigger.repo}}", "number": "{{trigger.number}}", "text": "Marked done by @{{trigger.sender}}; closing automatically." },
+    { "type": "github", "op": "close", "repo": "{{trigger.repo}}", "number": "{{trigger.number}}" }
+  ]
+}

@@ -8,7 +8,32 @@ const TRIGGERS = {
   webhook: { label: 'Webhook (HTTP call)' },
   interval: { label: 'Every N seconds' },
   daily: { label: 'Daily at a time' },
+  github: { label: 'GitHub event' },
+  mqtt: { label: 'MQTT message' },
 };
+
+const GITHUB_OPS = [
+  ['comment', 'Comment on issue/PR'], ['close', 'Close issue/PR'], ['reopen', 'Reopen issue/PR'],
+  ['add_labels', 'Add labels'], ['remove_label', 'Remove a label'], ['create_issue', 'Create an issue'],
+];
+
+function githubFields(a) {
+  const repo = { key: 'repo', label: 'Repository (owner/name)', placeholder: '{{trigger.repo}}' };
+  const number = { key: 'number', label: 'Issue/PR number', placeholder: '{{trigger.number}}', width: 'narrow' };
+  const op = { key: 'op', label: 'Operation', type: 'select', options: GITHUB_OPS, rerender: true };
+  switch (a.op) {
+    case 'create_issue':
+      return [[op, repo], [{ key: 'text', label: 'Title' }], [{ key: 'body', label: 'Body (Markdown)', type: 'textarea' }]];
+    case 'comment':
+      return [[op, repo, number], [{ key: 'text', label: 'Comment (Markdown)', type: 'textarea', placeholder: 'Thanks @{{trigger.sender}}!' }]];
+    case 'add_labels':
+      return [[op, repo, number], [{ key: 'text', label: 'Labels (comma-separated)', placeholder: 'triage, needs-info' }]];
+    case 'remove_label':
+      return [[op, repo, number], [{ key: 'text', label: 'Label', placeholder: 'in-progress' }]];
+    default:
+      return [[op, repo, number]];
+  }
+}
 
 const OPS = [
   ['==', 'equals'], ['!=', 'does not equal'], ['>', 'greater than'], ['>=', 'at least'],
@@ -57,6 +82,20 @@ const ACTIONS = {
     defaults: { field: 'steps.1.status', op: '==', value: '200' },
     fields: 'condition',
   },
+  github: {
+    label: 'GitHub: issue / PR action',
+    defaults: { op: 'comment', repo: '{{trigger.repo}}', number: '{{trigger.number}}', text: '', body: '' },
+    fields: githubFields,
+  },
+  mqtt_publish: {
+    label: 'MQTT: publish message',
+    defaults: { topic: 'home/alerts', payload: '', retain: false },
+    fields: () => [
+      [{ key: 'topic', label: 'Topic', placeholder: 'home/{{trigger.body.room}}/alert' }],
+      [{ key: 'payload', label: 'Payload', type: 'textarea', placeholder: '{"temp": {{trigger.payload.temp}}}' }],
+      [{ key: 'retain', label: 'Retain (broker keeps the last message for new subscribers)', type: 'checkbox' }],
+    ],
+  },
 };
 
 // ---------- state ----------
@@ -73,6 +112,7 @@ const state = {
   filter: '',
   testPayload: '{\n  "room": "Office",\n  "temp": 31\n}',
   running: false,
+  status: { mqtt: { configured: false }, github: { tokenConfigured: false } },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -137,6 +177,8 @@ function triggerSummary(t) {
   }
   if (t.type === 'daily') return `Daily at ${t.at}`;
   if (t.type === 'webhook') return 'Webhook';
+  if (t.type === 'github') return `GitHub: ${t.events || ''}`;
+  if (t.type === 'mqtt') return `MQTT: ${t.topic || ''}`;
   return 'Manual';
 }
 
@@ -154,6 +196,17 @@ async function loadTraces() {
 
 async function loadNotifications() {
   state.notifications = await api('GET', '/api/notifications');
+}
+
+async function loadStatus() {
+  state.status = await api('GET', '/api/status');
+}
+
+function mqttStatusLine() {
+  const m = state.status.mqtt;
+  if (!m.configured) return h('div', { class: 'warn-note' }, `Broker not set up: ${m.error || 'set MQTT_URL'}. Example: MQTT_URL=mqtt://user:pass@192.168.1.10:1883`);
+  return h('div', { class: m.connected ? 'ok-note' : 'warn-note' },
+    m.connected ? `Connected to ${m.broker}` : `Not connected to ${m.broker}${m.error ? ` — ${m.error}` : ' (retrying)'}`);
 }
 
 function confirmDiscard() {
@@ -220,8 +273,12 @@ function renderToolbarState() {
 
 // A labelled input bound to obj[key]. `rerender` redraws the editor after a change (for selects that change layout).
 function field(obj, f, rerender) {
-  const set = (v) => { obj[f.key] = v; markDirty(); if (rerender) renderEditor(); };
+  const set = (v) => { obj[f.key] = v; markDirty(); if (rerender || f.rerender) renderEditor(); };
   let input;
+  if (f.type === 'checkbox') {
+    return h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: !!obj[f.key], onchange: (e) => set(e.target.checked) }), f.label);
+  }
   if (f.type === 'textarea') {
     input = h('textarea', { rows: 3, placeholder: f.placeholder || '', value: obj[f.key] ?? '', oninput: (e) => set(e.target.value) });
   } else if (f.type === 'select') {
@@ -254,6 +311,8 @@ function renderTrigger(d) {
       d.trigger = { type };
       if (type === 'interval') d.trigger.seconds = 60;
       if (type === 'daily') d.trigger.at = '08:00';
+      if (type === 'github') Object.assign(d.trigger, { events: 'issues', actions: 'labeled', repo: '' });
+      if (type === 'mqtt') Object.assign(d.trigger, { topic: 'home/+/temperature', ignore_retained: true });
       markDirty();
       renderEditor();
     },
@@ -262,6 +321,31 @@ function renderTrigger(d) {
   const body = [];
   if (t.type === 'interval') body.push(h('div', { class: 'row' }, field(t, { key: 'seconds', label: 'Every (seconds, min 5)', type: 'number', min: 5, width: 'narrow' })));
   if (t.type === 'daily') body.push(h('div', { class: 'row' }, field(t, { key: 'at', label: 'Time (server local time)', type: 'time', width: 'narrow' })));
+  if (t.type === 'mqtt') {
+    body.push(h('div', { class: 'row' }, field(t, { key: 'topic', label: 'Topic (+ = one level, # = everything below)', placeholder: 'home/+/temperature' })));
+    body.push(field(t, { key: 'ignore_retained', label: 'Ignore retained messages (old values the broker replays on connect)', type: 'checkbox' }));
+    body.push(h('div', { class: 'muted' }, 'The message is available as trigger.payload (parsed JSON, or text) and its topic as trigger.topic.'));
+    body.push(mqttStatusLine());
+  }
+  if (t.type === 'github') {
+    body.push(h('div', { class: 'row' },
+      field(t, { key: 'events', label: 'Events (comma-separated, * = all)', placeholder: 'issues, pull_request' }),
+      field(t, { key: 'actions', label: 'Only these actions (optional)', placeholder: 'opened, labeled, closed' }),
+      field(t, { key: 'repo', label: 'Only this repository (optional)', placeholder: 'owner/name' }),
+    ));
+    if (t.secret && d.id) {
+      const url = `${location.origin}/github/${d.id}`;
+      body.push(h('div', { class: 'webhook-box' },
+        h('div', { class: 'muted' }, 'In your repository: Settings → Webhooks → Add webhook. Use these values, choose the events you listed, and save. GitHub must be able to reach this server (deploy it, or use a tunnel such as cloudflared or ngrok).'),
+        h('div', { class: 'copy-row' }, h('span', { class: 'muted', style: 'width:110px' }, 'Payload URL'), h('code', {}, url), copyBtn(url)),
+        h('div', { class: 'copy-row' }, h('span', { class: 'muted', style: 'width:110px' }, 'Content type'), h('code', {}, 'application/json')),
+        h('div', { class: 'copy-row' }, h('span', { class: 'muted', style: 'width:110px' }, 'Secret'), h('code', {}, t.secret), copyBtn(t.secret)),
+      ));
+    } else {
+      body.push(h('div', { class: 'muted' }, 'Save to generate the webhook URL and secret.'));
+    }
+    body.push(h('div', { class: 'muted' }, 'Useful values: trigger.event, trigger.action, trigger.repo, trigger.number, trigger.title, trigger.label, trigger.labels, trigger.sender, trigger.payload.…'));
+  }
   if (t.type === 'manual') body.push(h('div', { class: 'muted' }, 'Runs only when you press Run now. Your test payload is available as trigger.body.'));
   if (t.type === 'webhook') {
     if (t.token && d.id) {
@@ -330,7 +414,15 @@ function renderActions(d) {
 
     let fields;
     if (def.fields === 'condition') fields = conditionFields(a);
-    else {
+    else if (typeof def.fields === 'function') {
+      fields = def.fields(a).map((row) => h('div', { class: 'row' }, row.map((f) => field(a, f))));
+      if (a.type === 'github' && !state.status.github.tokenConfigured) {
+        fields.push(h('div', { class: 'warn-note' }, 'Set GITHUB_TOKEN on the server (a token with Issues/Pull requests write access) before this action can run.'));
+      }
+      if (a.type === 'mqtt_publish' && !state.status.mqtt.configured) {
+        fields.push(h('div', { class: 'warn-note' }, 'Set MQTT_URL on the server (e.g. mqtt://user:pass@broker:1883) before this action can run.'));
+      }
+    } else {
       const ff = def.fields.map((f) => field(a, f));
       fields = a.type === 'http'
         ? [h('div', { class: 'row' }, ff[0], ff[1]), h('div', { class: 'row' }, ff[2], ff[3])]
@@ -386,6 +478,9 @@ function renderHelp() {
       item('{{steps.1.status}}', 'output of action 1 (an HTTP step gives status, ok and body)'),
       item('{{steps.1.body.name}}', 'a field from an HTTP JSON response'),
       item('{{vars.my_var}}', 'a value set by a Set variable action'),
+      item('{{trigger.number}}', 'GitHub issue/PR number (also trigger.repo, trigger.action, trigger.label, trigger.sender)'),
+      item('{{trigger.payload.issue.title}}', 'anything from the GitHub event or MQTT message'),
+      item('{{trigger.topic}}', 'the MQTT topic that matched'),
       item('{{now}}', 'current date and time'),
       item('{{automation.name}}', 'this automation’s name'),
     ),
@@ -426,7 +521,7 @@ function renderEditor() {
   root.replaceChildren(
     toolbar,
     h('textarea', {
-      class: 'desc', rows: 1, placeholder: 'Add a description (optional)', value: d.description || '',
+      class: 'desc', rows: Math.min(4, Math.max(1, Math.ceil((d.description || '').length / 95))), placeholder: 'Add a description (optional)', value: d.description || '',
       oninput: (e) => { d.description = e.target.value; markDirty(); },
     }),
     renderTrigger(d),
@@ -607,7 +702,7 @@ async function deleteCurrent() {
 
 function portable(d) {
   const { id, ...rest } = clone(d);
-  if (rest.trigger) delete rest.trigger.token;
+  if (rest.trigger) { delete rest.trigger.token; delete rest.trigger.secret; }
   return rest;
 }
 
@@ -675,7 +770,7 @@ window.addEventListener('beforeunload', (e) => {
 async function poll() {
   try {
     const before = state.traces.length ? `${state.traces[0].id}:${state.traces[0].status}` : '';
-    await Promise.all([loadList(), state.running ? null : loadTraces(), loadNotifications()]);
+    await Promise.all([loadList(), state.running ? null : loadTraces(), loadNotifications(), loadStatus()]);
     const after = state.traces.length ? `${state.traces[0].id}:${state.traces[0].status}` : '';
     if (before !== after && !state.running) renderPanel();
     else if (state.tab === 'notifications') renderPanel();
@@ -684,7 +779,7 @@ async function poll() {
 
 (async function init() {
   try {
-    await Promise.all([loadList(), loadNotifications()]);
+    await Promise.all([loadList(), loadNotifications(), loadStatus()]);
   } catch (e) {
     toast(`Could not reach the server: ${e.message}`, true);
   }

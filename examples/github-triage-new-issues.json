@@ -1,0 +1,12 @@
+{
+  "name": "Triage new issues",
+  "description": "Label every newly opened issue \"triage\" and send a notification.",
+  "enabled": true,
+  "mode": "parallel",
+  "trigger": { "type": "github", "events": "issues", "actions": "opened", "repo": "" },
+  "conditions": [],
+  "actions": [
+    { "type": "github", "op": "add_labels", "repo": "{{trigger.repo}}", "number": "{{trigger.number}}", "text": "triage" },
+    { "type": "notify", "title": "New issue #{{trigger.number}}", "message": "{{trigger.title}} ({{trigger.repo}})" }
+  ]
+}

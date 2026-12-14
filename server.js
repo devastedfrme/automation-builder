@@ -11,7 +11,11 @@ const { Engine } = require('./engine');
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const engine = new Engine(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const engine = new Engine(process.env.DATA_DIR || path.join(__dirname, 'data'), {
+  githubToken: process.env.GITHUB_TOKEN,
+  githubApiUrl: process.env.GITHUB_API_URL,
+  mqttUrl: process.env.MQTT_URL,
+});
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -104,7 +108,33 @@ async function handle(req, res) {
     return send(res, 202, { accepted: true, traceId: trace.id });
   }
 
+  // ---- GitHub webhook trigger (verified with X-Hub-Signature-256) ----
+  if ((match = p.match(/^\/github\/([\w-]+)$/))) {
+    if (m !== 'POST') return send(res, 405, { error: 'Use POST' });
+    const raw = await readBody(req);
+    const a = engine.get(match[1]);
+    const sig = String(req.headers['x-hub-signature-256'] || '');
+    if (!a || a.trigger.type !== 'github') return send(res, 404, { error: 'Unknown webhook' });
+    const expected = 'sha256=' + crypto.createHmac('sha256', a.trigger.secret).update(raw).digest('hex');
+    if (!safeEqual(sig, expected)) return send(res, 401, { error: 'Bad or missing signature — check the webhook secret' });
+    const event = String(req.headers['x-github-event'] || '');
+    if (event === 'ping') return send(res, 200, { pong: true });
+    if (!a.enabled) return send(res, 200, { ignored: 'automation is disabled' });
+    let payload;
+    try {
+      const type = String(req.headers['content-type'] || '');
+      payload = JSON.parse(type.includes('x-www-form-urlencoded') ? new URLSearchParams(raw).get('payload') || '{}' : raw || '{}');
+    } catch {
+      return send(res, 400, { error: 'Payload is not valid JSON' });
+    }
+    const result = engine.githubTrigger(a, event, payload, String(req.headers['x-github-delivery'] || ''));
+    if (result.ignored) return send(res, 200, { ignored: result.ignored });
+    const { trace } = engine.run(a.id, { type: 'github', data: result.data });
+    return send(res, 202, { accepted: true, traceId: trace.id });
+  }
+
   // ---- API ----
+  if (p === '/api/status' && m === 'GET') return send(res, 200, engine.status());
   if (p === '/api/automations' && m === 'GET') return send(res, 200, engine.list());
   if (p === '/api/automations' && m === 'POST') return send(res, 201, engine.create(await jsonBody(req)));
   if (p === '/api/notifications' && m === 'GET') return send(res, 200, engine.notifications());

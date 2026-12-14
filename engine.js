@@ -5,13 +5,18 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { MqttClient, topicMatches, validFilter, validTopic } = require('./mqtt');
 
 const MAX_TRACES = 50;
 const MAX_NOTIFICATIONS = 100;
-const TRIGGER_TYPES = ['manual', 'interval', 'daily', 'webhook'];
-const ACTION_TYPES = ['log', 'notify', 'http', 'delay', 'set_var', 'condition'];
+const TRIGGER_TYPES = ['manual', 'interval', 'daily', 'webhook', 'github', 'mqtt'];
+const ACTION_TYPES = ['log', 'notify', 'http', 'delay', 'set_var', 'condition', 'github', 'mqtt_publish'];
 const OPS = ['==', '!=', '>', '>=', '<', '<=', 'contains', 'exists', 'not_exists'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+const GITHUB_OPS = ['comment', 'close', 'reopen', 'add_labels', 'remove_label', 'create_issue'];
+
+// "issues, pull_request" → ["issues", "pull_request"]
+const csv = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 
 const newId = () => crypto.randomBytes(6).toString('hex');
 const newToken = () => crypto.randomBytes(16).toString('hex');
@@ -123,6 +128,26 @@ function normalizeAction(a, i) {
     case 'condition':
       Object.assign(out, normalizeCondition(a, where));
       break;
+    case 'github': {
+      if (!GITHUB_OPS.includes(a.op)) throw badRequest(`${where}: unknown GitHub operation "${a.op}"`);
+      out.op = a.op;
+      out.repo = str(a.repo, 200).trim() || '{{trigger.repo}}';
+      out.number = a.op === 'create_issue' ? '' : str(a.number, 100).trim() || '{{trigger.number}}';
+      out.text = str(a.text, 20000);
+      out.body = a.op === 'create_issue' ? str(a.body, 20000) : '';
+      if (['comment', 'add_labels', 'remove_label', 'create_issue'].includes(a.op) && !out.text.trim()) {
+        throw badRequest(`${where}: ${a.op === 'create_issue' ? 'title' : a.op === 'comment' ? 'comment text' : 'label'} is required`);
+      }
+      break;
+    }
+    case 'mqtt_publish': {
+      out.topic = str(a.topic, 500).trim();
+      if (!out.topic) throw badRequest(`${where}: topic is required`);
+      if (!out.topic.includes('{{') && !validTopic(out.topic)) throw badRequest(`${where}: publish topics can't contain + or #`);
+      out.payload = str(a.payload, 20000);
+      out.retain = !!a.retain;
+      break;
+    }
   }
   return out;
 }
@@ -142,10 +167,33 @@ function normalize(input, existing) {
   } else if (t.type === 'webhook') {
     // Never trust a token sent by the client; keep the stored one or mint a new one.
     trigger.token = existing?.trigger?.token || newToken();
+  } else if (t.type === 'github') {
+    const events = csv(t.events);
+    if (!events.length) throw badRequest('GitHub trigger: list at least one event, e.g. issues');
+    if (!events.every((e) => e === '*' || /^[a-z_]+$/.test(e))) throw badRequest('GitHub trigger: event names look like issues, pull_request, push');
+    trigger.events = events.join(', ');
+    trigger.actions = csv(t.actions).join(', ');
+    trigger.repo = str(t.repo, 200).trim();
+    if (trigger.repo && !/^[\w.-]+\/[\w.-]+$/.test(trigger.repo)) throw badRequest('GitHub trigger: repository must look like owner/name');
+    // Server-generated secret used to verify GitHub's signature; never taken from the client.
+    trigger.secret = existing?.trigger?.type === 'github' && existing.trigger.secret ? existing.trigger.secret : newToken();
+  } else if (t.type === 'mqtt') {
+    trigger.topic = str(t.topic, 500).trim();
+    if (!validFilter(trigger.topic)) throw badRequest('MQTT trigger: enter a topic such as home/+/temperature ("#" only at the end)');
+    trigger.ignore_retained = t.ignore_retained !== false;
   }
   if (!Array.isArray(a.conditions || [])) throw badRequest('conditions must be a list');
   if (!Array.isArray(a.actions || [])) throw badRequest('actions must be a list');
   if ((a.actions || []).length > 50) throw badRequest('At most 50 actions');
+  const actions = (a.actions || []).map(normalizeAction);
+  // Publishing to the topic you listen on would re-trigger forever.
+  if (trigger.type === 'mqtt') {
+    actions.forEach((act, i) => {
+      if (act.type === 'mqtt_publish' && !act.topic.includes('{{') && topicMatches(trigger.topic, act.topic)) {
+        throw badRequest(`Action ${i + 1} publishes to "${act.topic}", which this automation listens to — that would loop forever`);
+      }
+    });
+  }
   return {
     name: str(a.name, 100).trim() || 'Untitled automation',
     description: str(a.description, 1000),
@@ -153,7 +201,34 @@ function normalize(input, existing) {
     mode: a.mode === 'parallel' ? 'parallel' : 'single',
     trigger,
     conditions: (a.conditions || []).map((c, i) => normalizeCondition(c, `Condition ${i + 1}`)),
-    actions: (a.actions || []).map(normalizeAction),
+    actions,
+  };
+}
+
+// Turns a GitHub webhook delivery into trigger data, or returns { ignored } when filters don't match.
+function githubTriggerData(trigger, event, payload, delivery) {
+  const events = csv(trigger.events);
+  if (!events.includes('*') && !events.includes(event)) return { ignored: `event "${event}" not selected` };
+  const action = payload && typeof payload === 'object' ? payload.action || '' : '';
+  const actions = csv(trigger.actions);
+  if (actions.length && !actions.includes(action)) return { ignored: `action "${action}" not selected` };
+  const repo = payload?.repository?.full_name || '';
+  if (trigger.repo && trigger.repo.toLowerCase() !== repo.toLowerCase()) return { ignored: `repository "${repo}" not selected` };
+  const item = payload?.issue || payload?.pull_request || {};
+  return {
+    data: {
+      event,
+      action,
+      delivery,
+      repo,
+      number: item.number ?? null,
+      title: item.title ?? null,
+      url: item.html_url ?? null,
+      label: payload?.label?.name ?? null,
+      labels: (item.labels || []).map((l) => l.name),
+      sender: payload?.sender?.login ?? null,
+      payload,
+    },
   };
 }
 
@@ -207,7 +282,14 @@ function seed() {
 }
 
 class Engine {
-  constructor(dataDir) {
+  constructor(dataDir, opts = {}) {
+    this.opts = {
+      githubToken: opts.githubToken || '',
+      githubApiUrl: (opts.githubApiUrl || 'https://api.github.com').replace(/\/+$/, ''),
+      mqttUrl: opts.mqttUrl || '',
+    };
+    this.mqtt = null;
+    this.mqttError = null;
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'db.json');
     this.db = { automations: [], traces: {}, notifications: [] };
@@ -288,6 +370,7 @@ class Engine {
     if (i === -1) return false;
     this.unschedule(id);
     this.db.automations.splice(i, 1);
+    this.syncMqttSubscriptions();
     delete this.db.traces[id];
     this.save();
     return true;
@@ -309,6 +392,17 @@ class Engine {
   // ----- scheduling -----
 
   start() {
+    if (this.opts.mqttUrl) {
+      try {
+        this.mqtt = new MqttClient(this.opts.mqttUrl);
+        this.mqtt.on('message', (topic, payload, info) => this.onMqttMessage(topic, payload, info));
+        this.mqtt.on('connect', () => console.log(`MQTT connected to ${this.mqtt.broker}`));
+        this.mqtt.connect();
+      } catch (e) {
+        this.mqttError = e.message;
+        console.error('MQTT disabled:', e.message);
+      }
+    }
     for (const a of this.db.automations) this.schedule(a);
     this.tickTimer = setInterval(() => this.tickDaily(), 10_000);
     this.tickDaily();
@@ -317,11 +411,13 @@ class Engine {
   stop() {
     clearInterval(this.tickTimer);
     for (const id of [...this.timers.keys()]) this.unschedule(id);
+    if (this.mqtt) this.mqtt.close();
   }
 
   unschedule(id) {
     clearInterval(this.timers.get(id));
     this.timers.delete(id);
+    this.syncMqttSubscriptions();
   }
 
   schedule(a) {
@@ -330,6 +426,74 @@ class Engine {
       const timer = setInterval(() => this.run(a.id, { type: 'interval' }), a.trigger.seconds * 1000);
       this.timers.set(a.id, timer);
     }
+    this.syncMqttSubscriptions();
+  }
+
+  // Subscribe to exactly the topics that enabled MQTT automations listen on.
+  syncMqttSubscriptions() {
+    if (!this.mqtt) return;
+    const wanted = new Set(
+      this.db.automations.filter((a) => a.enabled && a.trigger.type === 'mqtt').map((a) => a.trigger.topic),
+    );
+    for (const f of [...this.mqtt.subs]) if (!wanted.has(f)) this.mqtt.unsubscribe(f);
+    for (const f of wanted) this.mqtt.subscribe(f);
+  }
+
+  onMqttMessage(topic, buf, info) {
+    const raw = buf.toString('utf8');
+    let payload = raw;
+    try {
+      payload = JSON.parse(raw);
+    } catch { /* plain text payload */ }
+    for (const a of this.db.automations) {
+      if (!a.enabled || a.trigger.type !== 'mqtt' || !topicMatches(a.trigger.topic, topic)) continue;
+      if (info.retain && a.trigger.ignore_retained) continue;
+      this.run(a.id, { type: 'mqtt', data: { topic, payload, raw: raw.slice(0, 5000), retained: info.retain } });
+    }
+  }
+
+  status() {
+    return {
+      mqtt: this.mqtt
+        ? this.mqtt.status()
+        : { configured: false, error: this.mqttError || 'Set MQTT_URL to connect to a broker' },
+      github: {
+        tokenConfigured: !!this.opts.githubToken,
+        apiUrl: this.opts.githubApiUrl,
+      },
+    };
+  }
+
+  githubTrigger(a, event, payload, delivery) {
+    return githubTriggerData(a.trigger, event, payload, delivery);
+  }
+
+  async githubApi(method, apiPath, body) {
+    if (!this.opts.githubToken) throw new Error('GITHUB_TOKEN is not set on the server');
+    const res = await fetch(this.opts.githubApiUrl + apiPath, {
+      method,
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${this.opts.githubToken}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'automation-builder',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    let data;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text.slice(0, 2000);
+    }
+    if (!res.ok) {
+      const msg = data && data.message ? data.message : res.statusText;
+      throw Object.assign(new Error(`GitHub API ${res.status}: ${msg}`), { output: { status: res.status, body: data } });
+    }
+    return { status: res.status, data };
   }
 
   tickDaily() {
@@ -517,10 +681,54 @@ class Engine {
       }
       case 'condition':
         return evalCondition(action, ctx);
+      case 'github': {
+        const repo = render(action.repo, ctx).trim();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error(`Repository "${repo}" must look like owner/name`);
+        const base = `/repos/${repo}`;
+        if (action.op === 'create_issue') {
+          const r = await this.githubApi('POST', `${base}/issues`, { title: render(action.text, ctx), body: render(action.body, ctx) });
+          return { op: action.op, repo, number: r.data.number, url: r.data.html_url };
+        }
+        const number = render(action.number, ctx).trim();
+        if (!/^\d+$/.test(number)) throw new Error(`Issue/PR number "${number}" is not a number`);
+        const issue = `${base}/issues/${number}`;
+        let r;
+        switch (action.op) {
+          case 'comment':
+            r = await this.githubApi('POST', `${issue}/comments`, { body: render(action.text, ctx) });
+            return { op: action.op, repo, number: Number(number), url: r.data.html_url };
+          case 'close':
+          case 'reopen':
+            r = await this.githubApi('PATCH', issue, { state: action.op === 'close' ? 'closed' : 'open' });
+            return { op: action.op, repo, number: Number(number), state: r.data.state };
+          case 'add_labels': {
+            const labels = csv(render(action.text, ctx));
+            r = await this.githubApi('POST', `${issue}/labels`, { labels });
+            return { op: action.op, repo, number: Number(number), labels: (r.data || []).map((l) => l.name) };
+          }
+          case 'remove_label': {
+            const label = render(action.text, ctx).trim();
+            await this.githubApi('DELETE', `${issue}/labels/${encodeURIComponent(label)}`);
+            return { op: action.op, repo, number: Number(number), removed: label };
+          }
+        }
+        throw new Error(`Unknown GitHub operation ${action.op}`);
+      }
+      case 'mqtt_publish': {
+        if (!this.mqtt) throw new Error(this.mqttError || 'MQTT is not configured (set MQTT_URL)');
+        const topic = render(action.topic, ctx).trim();
+        if (!validTopic(topic)) throw new Error(`"${topic}" is not a valid topic to publish to`);
+        if (ctx.trigger.type === 'mqtt' && ctx.trigger.topic === topic) {
+          throw new Error(`Refusing to publish to "${topic}": it is the topic that triggered this run`);
+        }
+        const payload = render(action.payload, ctx);
+        this.mqtt.publish(topic, payload, { retain: action.retain });
+        return { topic, payload, retain: action.retain };
+      }
       default:
         throw new Error(`Unknown action type ${action.type}`);
     }
   }
 }
 
-module.exports = { Engine, render, compare, normalize, TRIGGER_TYPES, ACTION_TYPES, OPS };
+module.exports = { Engine, render, compare, normalize, githubTriggerData, TRIGGER_TYPES, ACTION_TYPES, OPS };

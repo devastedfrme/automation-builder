@@ -1,0 +1,12 @@
+{
+  "name": "Temperature alert (MQTT)",
+  "description": "Any sensor on home/<room>/temperature above 28 publishes an alert and sends a notification. Needs MQTT_URL on the server.",
+  "enabled": true,
+  "mode": "parallel",
+  "trigger": { "type": "mqtt", "topic": "home/+/temperature", "ignore_retained": true },
+  "conditions": [{ "field": "trigger.payload.value", "op": ">", "value": "28" }],
+  "actions": [
+    { "type": "mqtt_publish", "topic": "home/alerts", "payload": "{\"topic\": \"{{trigger.topic}}\", \"value\": {{trigger.payload.value}}}", "retain": false },
+    { "type": "notify", "title": "Too hot", "message": "{{trigger.topic}} reports {{trigger.payload.value}}°C" }
+  ]
+}

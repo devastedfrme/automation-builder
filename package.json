@@ -1,7 +1,7 @@
 {
   "name": "automation-builder",
   "version": "1.0.0",
-  "description": "Visual trigger → condition → action automation builder with run traces. No dependencies.",
+  "description": "Visual trigger \u2192 condition \u2192 action automation builder: webhooks, GitHub events, MQTT, schedules, run traces. No runtime dependencies.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -11,6 +11,22 @@
     "node": ">=18"
   },
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/devastedfrme/automation-builder.git" },
-  "keywords": ["automation", "workflow", "webhooks", "no-code", "scheduler", "nodejs"]
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devastedfrme/automation-builder.git"
+  },
+  "keywords": [
+    "automation",
+    "github-webhooks",
+    "home-automation",
+    "mqtt",
+    "no-code",
+    "nodejs",
+    "scheduler",
+    "webhooks",
+    "workflow"
+  ],
+  "devDependencies": {
+    "aedes": "^0.51.3"
+  }
 }
