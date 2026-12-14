@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Automation Builder</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h1>Automations</h1>
+        <button id="new-btn" class="btn primary small" title="New automation">+ New</button>
+      </div>
+      <input id="search" class="search" type="search" placeholder="Search automations">
+      <ul id="list" class="list"></ul>
+      <div class="sidebar-foot">
+        <button id="import-btn" class="btn ghost small">Import JSON</button>
+        <input id="import-file" type="file" accept="application/json,.json" hidden>
+      </div>
+    </aside>
+    <main id="editor" class="editor"></main>
+    <section id="panel" class="panel"></section>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
